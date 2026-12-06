@@ -1,0 +1,78 @@
+# Local environment values for agent-api-chart
+# Only include values that differ from base or are required for local
+
+# replicaCount left as 1 (default)
+
+image:
+  registry: ghcr.io/bouc-io
+  repository: application/agent/agent-api-server
+  tag: "1.0.2255735448" # This should be replaced by a real tag in production/deployment
+  pullPolicy: IfNotPresent
+
+service:
+  type: ClusterIP
+  port: 80
+
+ingress:
+  enabled: false
+  className: ""
+  annotations: {}
+  hosts:
+    - host: agent-chart.local
+      paths:
+        - path: /
+          pathType: ImplementationSpecific
+  tls: []
+
+autoscaling:
+  enabled: false
+  minReplicas: 1
+  maxReplicas: 100
+  targetCPUUtilizationPercentage: 80
+
+## Bundled PostgreSQL (postgres subchart): only the per-environment names live here, the
+## rest is in base.values.yaml. Keep them in sync with the DATABASE_URL in
+## infrastructure/external-secrets/externalsecrets/local/externalsecret-agent-db.yaml.
+postgres:
+  auth:
+    username: ps_agent
+    database: ps_agent_db
+
+environment:
+  # Environment identity for telemetry labels. ${ENVIRONMENT_ID} is substituted from the
+  # manually-created cluster-vars ConfigMap by Flux postBuild (local-config Kustomization).
+  ENVIRONMENT_ID: "${ENVIRONMENT_ID}"
+  NODE_ENV: "development"
+  PORT: 3000
+  CORS_ORIGIN: "*"
+  # LLM Configuration
+  OLLAMA_URL: "http://ollama-chart.default.svc.cluster.local:11434"
+  OLLAMA_MODEL: "ministral-3:3b"
+  # OAuth2 Configuration (for token refresh)
+  OAUTH_TOKEN_ENDPOINT: "https://sso.${CLUSTER_DOMAIN}/realms/users/protocol/openid-connect/token"
+  OAUTH_CLIENT_ID: "oauth2-proxy"
+  # Token verification (enforced). Audience is the resource, not the caller:
+  # the boucio-api client scope puts it in every token's `aud`.
+  OIDC_ISSUER: "https://sso.${CLUSTER_DOMAIN}/realms/users"
+  # Keys fetched from in-cluster Keycloak (Phase 13, step 13.4), as memory-api, the
+  # distiller and istiod already do: a fetch from inside the mesh gains nothing by
+  # leaving through the gateway, and the public sso host only resolves through a
+  # CoreDNS rewrite that glibc images reject. OIDC_ISSUER stays the public string,
+  # since that is what the token's `iss` carries.
+  OIDC_JWKS_URL: "http://keycloak-release-http.keycloak.svc.cluster.local/realms/users/protocol/openid-connect/certs"
+  OIDC_AUDIENCES: "boucio-api"
+  # SSL/TLS Configuration
+  ALLOW_SELF_SIGNED_CERTS: "true"
+  # Logging Configuration
+  LOG_LEVEL: "debug"
+  # Tool Execution Configuration
+  TOOL_DEFAULT_TIMEOUT_MS: "30000"
+  # Memory Service Configuration
+  MEMORY_SERVICE_URL: "http://memory-api-chart.default.svc.cluster.local:80"
+  MEMORY_SERVICE_ENABLED: "true"
+  # Distillation Service Configuration
+  DISTILLATION_SERVICE_URL: "http://memory-distiller-chart.default.svc.cluster.local:80"
+  DISTILLATION_ENABLED: "true"
+  # Instruction services (GAP 4)
+  ADMIN_API_URL: "http://admin-api-chart.default.svc.cluster.local:80"
+  PORTAL_API_URL: "http://portal-api-chart.default.svc.cluster.local:80"
