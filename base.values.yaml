@@ -1,0 +1,322 @@
+# Base values for agent-api-chart
+# These values should never change between environments or over time
+
+replicaCount: 1
+
+image:
+  registry: ghcr.io/bouc-io
+  repository: application/agent/agent-api-server
+  tag: "1.0.2255735448" # This should be replaced by a real tag in production/deployment
+  pullPolicy: IfNotPresent
+
+imagePullSecrets: []
+
+service:
+  type: ClusterIP
+  port: 80
+
+ingress:
+  enabled: false
+  className: ""
+  annotations: {}
+  hosts:
+    - host: chart-example.local
+      paths:
+        - path: /
+          pathType: ImplementationSpecific
+  tls: []
+
+serviceAccount:
+  create: true
+  automount: true
+  annotations: {}
+  name: ""
+
+# Applied to the Deployment object (not the pod template). Reloader watches the
+# Secrets and ConfigMaps this workload references and triggers a rolling restart
+# when one changes, which is what makes DB password rotation take effect: a
+# secretKeyRef env var is resolved at pod start and never refreshed.
+# Inert if stakater/Reloader is not installed in the cluster.
+deploymentAnnotations:
+  reloader.stakater.com/auto: "true"
+
+podAnnotations:
+  # Scraped by Prometheus for app-level metrics at /metrics (run counts/duration,
+  # LLM tokens, tool outcomes). Port must match the container listen port.
+  prometheus.io/scrape: "true"
+  prometheus.io/path: "/metrics"
+  prometheus.io/port: "3000"
+podLabels: {}
+# Pod level: only the seccomp profile. runAsNonRoot lives on the app container below,
+# because a pod-level value would also apply to the injected istio-init container,
+# which runs as root to set up iptables.
+podSecurityContext:
+  seccompProfile:
+    type: RuntimeDefault
+# The image runs as uid/gid 1001 (Dockerfile). Nothing writes to the image filesystem;
+# /tmp is an emptyDir below.
+# Exception to keep in mind: code_execute (ALLOW_CODE_EXECUTE, off in every values
+# file) runs sandboxes through the node's container runtime (Docker-out-of-Docker).
+# Enabling it needs a docker CLI in the image, the runtime socket mounted as a volume,
+# a nodeSelector for nodes that have one, and supplementalGroups with the socket's
+# group: uid 1001 cannot open a root-owned socket otherwise.
+securityContext:
+  runAsNonRoot: true
+  runAsUser: 1001
+  runAsGroup: 1001
+  allowPrivilegeEscalation: false
+  readOnlyRootFilesystem: true
+  capabilities:
+    drop:
+      - ALL
+
+# Graceful shutdown. The preStop sleep lets Istio and the Service endpoints stop
+# sending traffic before SIGTERM reaches the app. The app then stops taking jobs and
+# waits for its active runs (so a rollout does not re-run their tool calls) before
+# closing; its own forced exit (environment.SHUTDOWN_TIMEOUT_MS, 110s) fires inside
+# the 120s here. A run still going at 110s (one waiting for a HITL approval, say) is
+# picked up again by another pod.
+terminationGracePeriodSeconds: 120
+lifecycle:
+  preStop:
+    sleep:
+      seconds: 5
+
+# Measured about 176Mi typical, 199Mi peak. Request = typical use, limit = headroom; no CPU limit.
+# CPU request 50m (use is about 5m) keeps the sandbox HPA's 75% target meaningful.
+resources:
+  requests:
+    cpu: 50m
+    memory: 208Mi
+  limits:
+    memory: 384Mi
+
+autoscaling:
+  enabled: false
+  minReplicas: 1
+  maxReplicas: 100
+  targetCPUUtilizationPercentage: 80
+
+# PodDisruptionBudget over the Deployment pods (selectorLabels). maxUnavailable: 1 lets a
+# drain evict a single-replica pod and keeps one pod up when there are two or more.
+pdb:
+  create: true
+  minAvailable: ""
+  maxUnavailable: 1
+
+volumes:
+  - name: tmp
+    emptyDir: {}
+volumeMounts:
+  - name: tmp
+    mountPath: /tmp
+nodeSelector: {}
+tolerations: []
+affinity: {}
+
+# Kubernetes Health Probes (Phase 10)
+# Startup probe - allows time for DB migrations and initialization
+startupProbe:
+  httpGet:
+    path: /health/live
+    port: http
+  initialDelaySeconds: 5
+  periodSeconds: 5
+  timeoutSeconds: 3
+  failureThreshold: 30  # 30 * 5s = 150s max startup time
+
+# Liveness probe - restart if unhealthy
+livenessProbe:
+  httpGet:
+    path: /health/live
+    port: http
+  initialDelaySeconds: 0
+  periodSeconds: 15
+  timeoutSeconds: 5
+  failureThreshold: 3
+
+# Readiness probe - remove from traffic if not ready
+readinessProbe:
+  httpGet:
+    path: /health/ready
+    port: http
+  initialDelaySeconds: 0
+  periodSeconds: 10
+  timeoutSeconds: 5
+  failureThreshold: 3
+  successThreshold: 1
+
+# Run token vault (Phase 10). The Secret holding RUN_TOKEN_VAULT_KEY, populated by
+# External Secrets in both environments under the same name. The key encrypts the
+# users' access tokens that queued runs keep in Redis; rotating it only fails the
+# runs in flight (as session_expired), unlike admin-api's ENCRYPTION_KEY.
+runTokenVault:
+  existingSecret: boucio-agent-run-token-vault-secret
+
+# Default environment variables (can be overridden per environment)
+environment:
+  NODE_ENV: "production"
+  # Forced-exit deadline once SIGTERM arrives. Keep it below
+  # terminationGracePeriodSeconds minus the preStop sleep (120 - 5).
+  SHUTDOWN_TIMEOUT_MS: "110000"
+  PORT: 3000
+  ADMIN_API_URL: ""
+  PORTAL_API_URL: ""
+  # OpenTelemetry: the deployment template defaults OTEL_EXPORTER_OTLP_ENDPOINT to the node-local
+  # collector Service; set it here only to override. service.name surfaces in Jaeger/Grafana.
+  OTEL_SERVICE_NAME: "agent-api-server"
+  # Overridden from the cluster-vars ConfigMap via the HelmRelease (Flux postBuild).
+  ENVIRONMENT_ID: "unknown"
+  # Agent execution harness tuning (mirrors .env.example defaults)
+  MAX_EXECUTION_STEPS: 10
+  EXECUTOR_TIMEOUT_MS: 300000
+  LLM_BREAKER_THRESHOLD: 5
+  LLM_BREAKER_COOLDOWN_MS: 30000
+  OLLAMA_KEEP_ALIVE: "10m"
+  SSE_HEARTBEAT_MS: 15000
+  # Chat surface (/v1/chats, formerly chatbot-api-server). MAX_HISTORY_MESSAGES is 20 to
+  # match what that service shipped with; the code default is 10.
+  MAX_HISTORY_MESSAGES: 20
+  MEMORY_SEARCH_LIMIT: 10
+  OLLAMA_THINK: "false"
+  # Chat distillation is throttled rather than fired every turn: a chat turn is one
+  # message, so both a new-message count and a wall-clock interval must be met.
+  DISTILLATION_MIN_MESSAGES: 10
+  DISTILLATION_MIN_INTERVAL_MS: 900000
+  DISTILLATION_MAX_MESSAGES: 50
+  # Run token vault: a token with less than this many seconds left is refused when
+  # starting a run (401 token_near_expiry), so the client refreshes and retries.
+  # The vault itself has no lifetime setting: each entry lives exactly as long as
+  # its token (`exp`), so the lifetimes stay in Keycloak (Access Token Lifespan) and
+  # oauth2-proxy (cookie_refresh). Keep this well below lifespan - cookie_refresh.
+  RUN_TOKEN_MIN_VALIDITY_S: 300
+  # Eval harness HITL auto-approval master switch. Disabled by default; set "true" only
+  # on eval clusters so headless runs (options.eval_mode=true) skip the human gate.
+  EVAL_AUTO_APPROVE: "false"
+  # Sandboxed code execution (code_execute). Disabled by default; needs a container runtime.
+  ALLOW_CODE_EXECUTE: "false"
+  # Token verification. ENFORCED: every bearer token is checked against the realm
+  # JWKS before its claims are trusted, and the server refuses to start unless all
+  # three are set. They are empty here because the issuer is per-environment; the
+  # lcl and snbx value files supply them. A deploy with base values alone therefore
+  # crashloops with one clear message, which is deliberate: the only other options
+  # for an unconfigured verifier are rejecting everything or trusting everything.
+  # OIDC_ISSUER must equal the `iss` claim (the public issuer) even when the JWKS
+  # URL is in-cluster. OIDC_AUDIENCES names the resource being called, not the client.
+  OIDC_ISSUER: ""
+  OIDC_JWKS_URL: ""
+  OIDC_AUDIENCES: ""
+  SANDBOX_IMAGE: "python:3.11-slim"
+  SANDBOX_TIMEOUT_MS: "10000"
+  SANDBOX_MEMORY: "256m"
+  SANDBOX_CPUS: "1"
+  SANDBOX_PIDS: "128"
+
+## ---------------------------------------------------------------------------------------
+## Database connection (the app's side)
+## ---------------------------------------------------------------------------------------
+## The Secret the app reads DATABASE_URL from. External Secrets writes it (ExternalSecret
+## boucio-agent-db in infrastructure/external-secrets/externalsecrets/<env>/), in bundled
+## and external mode alike. External database: postgres.enabled: false, and the
+## ExternalSecret's DATABASE_URL points at it; no template change.
+database:
+  existingSecret: boucio-agent-db-secret
+
+## ---------------------------------------------------------------------------------------
+## CloudPirates postgres 0.22.1 (bundled mode). enabled: false = external database.
+## ref: https://github.com/CloudPirates-io/helm-charts/tree/main/charts/postgres
+## ---------------------------------------------------------------------------------------
+postgres:
+  enabled: true
+
+  ## Service and StatefulSet agent-api-chart-db, PVC data-agent-api-chart-db-0. Deliberately
+  ## NOT agent-api-chart-postgresql: the Bitnami PVC data-agent-api-chart-postgresql-0
+  ## outlives the Bitnami subchart, and a StatefulSet of that name would claim it (Bitnami
+  ## data layout, different uid). The ExternalSecret's DATABASE_URL host follows this name.
+  fullnameOverride: agent-api-chart-db
+
+  image:
+    ## pgvector on the official postgres:18 image (Debian trixie), multi-arch. The chart
+    ## reads the major version from the "pg18" in the tag, which sets PGDATA to
+    ## /var/lib/postgresql/18/docker.
+    repository: pgvector/pgvector
+    tag: 0.8.1-pg18-trixie
+    imagePullPolicy: IfNotPresent
+
+  auth:
+    ## username and database are per environment (lcl/snbx). The username becomes
+    ## POSTGRES_USER, the superuser of this dedicated database.
+    existingSecret: boucio-agent-db-secret
+    secretKeys:
+      adminPasswordKey: password
+
+  persistence:
+    enabled: true
+    size: 8Gi
+
+  ## Bitnami ran it at 100m/128Mi requests, 150m/192Mi limits. The memory limit is a bit
+  ## higher here, as for Keycloak: shared_buffers is 128MB and pg_restore builds indexes
+  ## during the cutover.
+  ## Measured about 180Mi typical, 204Mi peak (pgvector). No CPU limit (150m throttled it).
+  resources:
+    requests:
+      cpu: 20m
+      memory: 208Mi
+    limits:
+      memory: 384Mi
+
+  ## No NetworkPolicy (the chart has none) and no PDB, as for Keycloak: the database is
+  ## protected by its password and Istio STRICT mTLS.
+
+## ---------------------------------------------------------------------------------------
+## Cache connection (the app's side: BullMQ queues, SSE pub/sub, the run token vault)
+## ---------------------------------------------------------------------------------------
+## The Secret the app reads REDIS_URL from, written by External Secrets (ExternalSecret
+## boucio-agent-redis), in bundled and external mode alike. External cache (Memorystore):
+## valkey.enabled: false, and the ExternalSecret's REDIS_URL points at it.
+cache:
+  existingSecret: boucio-agent-redis-secret
+
+## ---------------------------------------------------------------------------------------
+## Valkey 1.0.0 (official valkey/valkey image), bundled mode. enabled: false = external.
+## ref: https://github.com/valkey-io/valkey-helm
+## ---------------------------------------------------------------------------------------
+valkey:
+  enabled: true
+
+  ## Keeps the Bitnami Service name, so REDIS_URL in the ExternalSecret is unchanged.
+  ## Valkey is a Deployment with PVC agent-api-chart-redis-master; the Bitnami StatefulSet
+  ## and its PVC redis-data-agent-api-chart-redis-master-0 do not clash with it.
+  fullnameOverride: agent-api-chart-redis-master
+
+  ## ACL auth. The default user is the one the app authenticates as (REDIS_URL carries a
+  ## password only), and the chart requires it to be defined when auth is on.
+  auth:
+    enabled: true
+    usersExistingSecret: boucio-agent-redis-secret
+    aclUsers:
+      default:
+        permissions: "~* &* +@all"
+        passwordKey: redis-password
+
+  persistence:
+    enabled: true
+    size: 1Gi
+
+  ## Measured about 9Mi typical, 17Mi peak. initResources covers the init container that
+  ## builds the ACL. No CPU limits.
+  resources:
+    requests:
+      cpu: 10m
+      memory: 32Mi
+    limits:
+      memory: 128Mi
+  initResources:
+    requests:
+      cpu: 10m
+      memory: 32Mi
+    limits:
+      memory: 128Mi
+
+  ## No NetworkPolicy (upstream default) and no PDB: Valkey is protected by its ACL
+  ## password and Istio STRICT mTLS.
